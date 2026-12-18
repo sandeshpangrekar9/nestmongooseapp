@@ -1,0 +1,467 @@
+NESTMONGOOSEAPP - ACTUAL SOURCE CODE AND API GUIDE
+
+This document explains the code that exists in this project. It does not describe hypothetical or generic endpoints.
+
+1. APPLICATION BOOTSTRAP
+
+src/main.ts
+- bootstraps AppModule with NestFactory.create.
+- calls app.setGlobalPrefix('api/v1'), so every controller route is prefixed with /api/v1.
+- applies helmet() to add security headers.
+- registers ValidationPipe globally. whitelist removes unrecognized DTO fields, forbidNonWhitelisted rejects them, and transform converts incoming query and body values to DTO types.
+- creates Swagger metadata with title "Admin Management API", description "NestJS MongoDB application", and version "1.0".
+- enables Swagger bearer authentication using addBearerAuth().
+- exposes Swagger UI at /api/docs.
+- listens on process.env.PORT or 3000.
+
+src/app.module.ts
+- loads ConfigModule.forRoot globally from .env and src/config/configuration.ts.
+- opens the MongoDB connection asynchronously through MongooseModule.forRootAsync.
+- reads MONGODB_URI from the nested configuration value mongodb.uri.
+- imports AuthModule, UsersModule, RolesModule, AddressesModule, and FamilyDetailsModule.
+
+src/config/configuration.ts
+- converts PORT and BCRYPT_ROUNDS to numbers.
+- reads MONGODB_URI into mongodb.uri.
+- reads JWT_SECRET into jwt.secret.
+- uses JWT_EXPIRES_IN or 60m for jwt.expiresIn.
+- defaults BCRYPT_ROUNDS to 12.
+
+src/app.controller.ts and src/app.service.ts
+- expose GET /api/v1/.
+- AppController calls AppService.getHello().
+- AppService returns the fixed string "Hello World!".
+
+2. MODULE AND DEPENDENCY-WIRING EXPLANATION
+
+All feature modules use MongooseModule.forFeature to register one or more schema/model pairs. Services receive models through @InjectModel(...).
+
+AuthorizationModule
+- imports UserSchema and RoleSchema.
+- provides and exports JwtAuthGuard and PermissionsGuard.
+- feature modules import it so their controllers can use the guards without redeclaring authorization providers.
+
+UsersModule
+- registers the User and Role models.
+- imports AuthorizationModule.
+- provides UsersController and UsersService.
+
+RolesModule
+- registers Role and User models.
+- imports AuthorizationModule.
+- provides RolesController and RolesService.
+
+AddressesModule
+- registers Address, User, and Role models.
+- imports AuthorizationModule.
+- provides AddressesController and AddressesService.
+
+FamilyDetailsModule
+- registers FamilyDetails, User, and Role models.
+- imports AuthorizationModule.
+- provides FamilyDetailsController and FamilyDetailsService.
+
+AuthModule
+- registers User and Role models.
+- provides AuthController, AuthService, and JwtStrategy.
+- configures JwtModule with the JWT secret and a fixed 15-minute sign lifetime.
+- exports JwtModule for authentication consumers.
+
+The project uses ESM. Its relative TypeScript imports use .js endings, such as './app.module.js', because package.json sets "type": "module".
+
+3. MONGOOSE SCHEMAS
+
+User schema - src/database/schemas/user.schema.ts
+- collection is users.
+- created_at and updated_at are maintained by timestamps.
+- first_name and last_name are required trimmed strings.
+- email is required, unique, lowercase, and trimmed.
+- mobile_number is required and unique.
+- password is required and select:false, preventing normal queries from including it.
+- role_id is an ObjectId reference to Role and is required.
+- is_active defaults to true.
+- created_by and updated_by are nullable ObjectId references to User.
+- role_id and created_at indexes are created for role and newest-user queries.
+
+Role schema - src/database/schemas/role.schema.ts
+- collection is roles.
+- role_name is required and trimmed.
+- slug is required, unique, lowercase, and trimmed.
+- permissions is an array of strings that defaults to an empty array.
+- is_system defaults to false.
+- created_by and updated_by are nullable User references.
+- Available permission values are maintained in src/common/constants/permissions.ts.
+
+Address schema - src/database/schemas/address.schema.ts
+- collection is addresses.
+- user_id is a required ObjectId reference to User.
+- address_type, address_line_1, city, state, country, and pincode are required.
+- address_line_2 is optional.
+- is_default defaults to false.
+- created_by and updated_by are nullable User references.
+- user_id and [user_id, created_at] indexes support nested-address reads and newest-address sorting.
+
+FamilyDetails schema - src/database/schemas/family-details.schema.ts
+- collection is family_details.
+- user_id is a required unique ObjectId reference to User.
+- father_name, mother_name, spouse_name, and marital_status are optional schema fields.
+- number_of_children defaults to 0 and must not be negative.
+- created_by and updated_by are nullable User references.
+- The unique user_id field ensures one family-details document per user.
+
+RefreshToken schema - src/database/schemas/refresh-token.schema.ts
+- collection is refresh_tokens.
+- user_id is a required ObjectId reference to User.
+- token_hash is required and select:false.
+- expires_at is required.
+- timestamps add created_at but do not add updated_at.
+- user_id and expires_at indexes exist; expires_at has a TTL index that removes expired documents.
+- This schema is registered in the database but is not currently used by AuthService's login flow.
+
+4. REQUEST DTO VALIDATION
+
+LoginDto - src/modules/auth/dto/login.dto.ts
+- email must pass @IsEmail().
+- password must be a non-empty string.
+
+CreateUserDto - src/modules/users/dto/create-user.dto.ts
+- first_name and last_name must be non-empty strings.
+- email must be an email address.
+- mobile_number must be a non-empty string.
+- password must be a string of at least eight characters.
+- role_id must be a valid MongoDB ObjectId.
+
+UpdateUserDto
+- is generated by OmitType(CreateUserDto, ['password']) and PartialType.
+- It permits partial updates of first_name, last_name, email, mobile_number, and role_id, but password cannot be updated through this DTO.
+
+QueryUsersDto
+- page defaults to 1 and must be an integer of at least 1.
+- limit defaults to 10 and must be from 1 through 100.
+- @Type(() => Number) converts query strings to numbers before validation.
+
+CreateRoleDto
+- role_name must be a non-empty string.
+- slug must be a non-empty string matching lowercase letters, numbers, and underscores.
+- permissions must be an array of unique values from AVAILABLE_PERMISSIONS.
+- @IsIn(..., { each: true }) validates every permission separately.
+
+UpdateRoleDto
+- is PartialType(CreateRoleDto), allowing each role property to be optional.
+
+CreateAddressDto
+- address_type, address_line_1, city, state, country, and pincode are required non-empty strings.
+- address_line_2 is optional.
+- is_default is optional and must be a boolean.
+
+UpdateAddressDto
+- uses PartialType(CreateAddressDto), making all address fields optional.
+
+CreateFamilyDetailsDto
+- all fields are optional.
+- name fields and marital_status must be strings when supplied.
+- number_of_children must be an integer greater than or equal to 0.
+
+UpdateFamilyDetailsDto
+- uses PartialType(CreateFamilyDetailsDto), making all family-detail fields optional.
+
+5. AUTHENTICATION AND AUTHORIZATION CODE
+
+JwtStrategy - src/modules/auth/strategies/jwt.strategy.ts
+- extracts a bearer token with passport-jwt.
+- rejects expired tokens.
+- verifies the token using jwt.secret from ConfigService.
+- reads payload.sub and converts it to request.user.user_id.
+
+JwtAuthGuard - src/common/guards/jwt-auth.guard.ts
+- extends AuthGuard('jwt').
+- activates the JwtStrategy when added to a route with @UseGuards(JwtAuthGuard, ...).
+
+Permissions decorator
+- src/common/decorators/permissions.decorator.ts defines PERMISSIONS_KEY.
+- @Permissions('users.read') places permission metadata on a route or controller.
+
+PermissionsGuard - src/common/guards/permissions.guard.ts
+- reads route and controller permission metadata with Reflector.
+- returns true immediately when no permissions are required.
+- validates request.user.user_id as a MongoDB ObjectId.
+- loads the user and checks is_active.
+- loads the user's role and requires every requested permission in role.permissions.
+- throws ForbiddenException for an inactive user, missing role, invalid ID, or insufficient permissions.
+- stores the database user in request.current_user; route parameters generally use request.user instead through @CurrentUser().
+
+CurrentUser decorator
+- returns request.user, which is populated by JwtStrategy as { user_id: payload.sub }.
+
+AVAILABLE_PERMISSIONS
+- includes auth.login.
+- includes users.create/read/update/delete.
+- includes roles.create/read/update/delete.
+- includes addresses.create/read/update/delete.
+- includes family_details.create/read/update/delete.
+
+6. LOGIN API
+
+Controller: src/modules/auth/auth.controller.ts
+Route: POST /api/v1/auth/login
+Swagger tag: Authentication
+Guards: none
+
+Login request fields:
+- email
+- password
+
+The controller passes LoginDto to AuthService.login.
+
+AuthService.login behavior:
+- lowercases the submitted email before querying.
+- explicitly selects the password field because UserSchema normally hides it with select:false.
+- throws 401 UnauthorizedException for an unknown email or incorrect password.
+- compares the submitted password with bcrypt.compare.
+- throws 403 ForbiddenException if is_active is false.
+- loads the user's Role.
+- requires the role to include auth.login.
+- signs an access token whose sub claim is the user's MongoDB ID.
+- returns access_token, token_type, expires_in, and a user object containing user_id, names, email, role_id, role_name, and permissions.
+
+The response's expires_in is returned as 900 because AuthService currently hardcodes this value. The JWT module is configured with a 15-minute sign lifetime.
+
+The current implementation does not return or store refresh tokens; RefreshTokenModel exists in the schema but is not used by AuthService.login.
+
+7. USERS APIs
+
+Controller: src/modules/users/users.controller.ts
+Base route: /api/v1/users
+Swagger tag: Users
+Authentication: @ApiBearerAuth() plus JwtAuthGuard and PermissionsGuard on the controller.
+
+POST /api/v1/users
+- permission: users.create
+- DTO: CreateUserDto
+- receives the current user through @CurrentUser().
+- UsersService.create lowercases email and checks email/mobile-number uniqueness.
+- validateRoleAssignment verifies the role exists and the current user is active and allowed to assign every permission in that role.
+- password is hashed with bcrypt using bcryptRounds, defaulting to 12.
+- the new document stores role_id and created_by as ObjectIds.
+- the response omits password and includes user_id, names, email, mobile_number, and role_id.
+- email/mobile-number duplicates produce a 409 conflict. Invalid role IDs produce 400, missing roles produce 404, and permission escalation produces 403.
+
+GET /api/v1/users
+- permission: users.read
+- DTO: QueryUsersDto
+- UsersService.findAll executes data and count queries in parallel.
+- passwords are excluded with select('-password').
+- role_id is populated as role_name and slug.
+- documents are sorted by created_at descending, then paginated with skip and limit.
+- response contains data plus total, page, limit, and total_pages.
+
+GET /api/v1/users/:user_id
+- permission: users.read
+- validates user_id as an ObjectId.
+- selects no password and populates role_id with role_name and slug.
+- returns 400 for invalid IDs and 404 if the user does not exist.
+
+PUT /api/v1/users/:user_id
+- permission: users.update
+- DTO: UpdateUserDto
+- validates the target user ID.
+- when role_id is supplied, validates that the current user may assign it.
+- lowercases email and converts role_id to ObjectId when supplied.
+- adds updated_by from the current authenticated user.
+- uses findByIdAndUpdate with runValidators and returns the updated password-free populated document.
+- password is not accepted by this DTO.
+
+DELETE /api/v1/users/:user_id
+- permission: users.delete
+- this is a soft deactivation, not deletion.
+- rejects deactivation of the caller's own account.
+- sets is_active false and updated_by, and excludes password in the lookup result.
+- returns a success message and user_id.
+
+8. ROLES APIs
+
+Controller: src/modules/roles/roles.controller.ts
+Base route: /api/v1/roles
+Swagger tag: Roles
+Protected by JWT and permission guards.
+
+POST /api/v1/roles
+- permission: roles.create
+- DTO: CreateRoleDto
+- validatePermissions loads the current user and role and prevents the caller from granting permissions absent from its own role.
+- slug is lowercased and role is created with is_system false.
+- created_by is the current user's ObjectId.
+- duplicate slug produces a 409 conflict.
+
+GET /api/v1/roles
+- permission: roles.read
+- sorts roles by role_name in ascending order and returns lean objects.
+
+GET /api/v1/roles/:role_id
+- permission: roles.read
+- validates ObjectId format and returns 404 for a missing role.
+
+PUT /api/v1/roles/:role_id
+- permission: roles.update
+- DTO: UpdateRoleDto
+- returns 404 if the role is missing.
+- rejects modification of is_system roles.
+- if permissions are changed, prevents permission escalation.
+- lowercases dto.slug and updates only supplied properties.
+- sets updated_by to the current user.
+- duplicate slug produces 409.
+
+DELETE /api/v1/roles/:role_id
+- permission: roles.delete
+- rejects invalid IDs, missing roles, system roles, and roles assigned to at least one user.
+- deletes only an unassigned non-system role.
+- returns "Role deleted successfully".
+
+9. ADDRESSES APIs
+
+Controller: src/modules/addresses/addresses.controller.ts
+Base route: /api/v1/users/:user_id/addresses
+Swagger tag: Addresses
+Protected by JWT and permission guards.
+
+Every address method first calls validateUser.
+- invalid user_id returns 400.
+- unknown user_id returns 404.
+
+POST /api/v1/users/:user_id/addresses
+- permission: addresses.create
+- DTO: CreateAddressDto
+- if is_default is true, every existing default address for the user is changed to false first.
+- creates the address with user_id and created_by ObjectIds.
+
+GET /api/v1/users/:user_id/addresses
+- permission: addresses.read
+- sorts default addresses first, then newest addresses.
+- sort order is is_default descending and created_at descending.
+
+GET /api/v1/users/:user_id/addresses/:address_id
+- permission: addresses.read
+- validates address_id and queries by both address ID and user ID.
+- returns 404 if the address belongs to another user or does not exist.
+
+PUT /api/v1/users/:user_id/addresses/:address_id
+- permission: addresses.update
+- DTO: UpdateAddressDto
+- verifies both user and address, and that the address belongs to that user.
+- setting is_default true clears other default addresses for the user.
+- Object.assign applies DTO fields and updated_by, then document.save runs validation.
+
+DELETE /api/v1/users/:user_id/addresses/:address_id
+- permission: addresses.delete
+- deletes only an address matching both address_id and user_id.
+- returns "Address deleted successfully".
+
+10. FAMILY DETAILS APIs
+
+Controller: src/modules/family-details/family-details.controller.ts
+Base route: /api/v1/users/:user_id/family-details
+Swagger tag: Family Details
+Protected by JWT and permission guards.
+
+POST /api/v1/users/:user_id/family-details
+- permission: family_details.create
+- DTO: CreateFamilyDetailsDto
+- calls findOneAndUpdate with upsert true.
+- $set writes supplied fields and updated_by.
+- $setOnInsert writes user_id and created_by when a new document is inserted.
+- runValidators is enabled.
+- creates or replaces the user's existing family-details data even though it is labeled POST.
+- duplicate-key races become 400 BadRequestException.
+
+GET /api/v1/users/:user_id/family-details
+- permission: family_details.read
+- validates the user and fetches the unique family-details document.
+- returns 404 if no family-details document exists.
+
+PUT /api/v1/users/:user_id/family-details
+- permission: family_details.update
+- DTO: UpdateFamilyDetailsDto
+- updates supplied fields with $set and sets updated_by.
+- runValidators is enabled.
+- returns 404 with "Create it first" if no document exists.
+
+DELETE /api/v1/users/:user_id/family-details
+- permission: family_details.delete
+- deletes the family-details document for the specified user.
+- returns "Family details deleted successfully" or 404 if it does not exist.
+
+11. ADMIN SEED CODE
+
+src/seeds/admin.seed.ts
+- imports dotenv/config and creates an application context rather than an HTTP server.
+- obtains ConfigService, UserModel, and RoleModel.
+- requires ADMIN_EMAIL, ADMIN_PASSWORD, and ADMIN_MOBILE_NUMBER.
+- requires the password to contain at least 12 characters.
+- findOneAndUpdate the role with slug admin:
+  - sets role_name to Admin.
+  - grants every AVAILABLE_PERMISSION.
+  - sets is_system true.
+  - creates the role only if it does not exist.
+- lowercases ADMIN_EMAIL before looking up or creating the account.
+- if the admin user does not exist, hashes the password with bcryptRounds and creates a user with the admin role.
+- if the user exists, it assigns the admin role and sets is_active true.
+- closes the application context after success or failure.
+
+12. SWAGGER AND API DOCUMENTATION
+
+Swagger UI is available at:
+- http://localhost:3000/api/docs
+- or http://localhost:<PORT>/api/docs if PORT is changed.
+
+This project uses:
+- @ApiTags() to group Authentication, Users, Roles, Addresses, and Family Details endpoints.
+- @ApiBearerAuth() on protected controllers.
+- addBearerAuth() in the Swagger document configuration.
+
+To test a protected API:
+1. Call POST /api/v1/auth/login.
+2. Copy access_token from the response.
+3. Open the Swagger Authorize dialog.
+4. Enter the token as a bearer token.
+5. Call a protected endpoint such as GET /api/v1/users.
+
+Swagger currently documents routes and authentication metadata, but the controllers do not add detailed @ApiOperation or @ApiResponse descriptions for every endpoint.
+
+13. ERROR AND DATA-PROTECTION BEHAVIOR
+
+- Passwords are hidden by select:false in UserSchema and excluded with -password in read/update flows.
+- bcrypt hashes passwords before user creation.
+- Global whitelist validation strips undeclared DTO fields; forbidNonWhitelisted rejects them.
+- Login failures do not reveal whether email or password was wrong.
+- Permission checks prevent callers from granting roles or permissions they do not possess.
+- ObjectId parameters are validated before database lookup.
+- Duplicate email, mobile number, and role slug values produce conflict responses.
+- soft deletion is used for users: DELETE sets is_active false rather than removing the document.
+- system roles cannot be updated or deleted.
+- roles cannot be deleted while assigned to users.
+- nested address operations are constrained by user_id.
+- family_details use a unique user_id and upsert/update semantics.
+
+14. PACKAGE SCRIPTS FOR THE CURRENT PROJECT
+
+- npm run start: starts the Nest application.
+- npm run start:dev: starts in watch mode.
+- npm run start:debug: starts the debugger and watch mode.
+- npm run start:prod: runs node dist/main.
+- npm run build: compiles with the Nest CLI.
+- npm run seed:admin: builds and runs dist/seeds/admin.seed.js.
+- npm run format: formats src and test TypeScript files.
+- npm run lint: runs oxlint for src and test.
+- npm run test: runs Vitest unit tests.
+- npm run test:e2e: runs the configured end-to-end Vitest suite.
+- npm run test:cov: runs the coverage suite.
+
+15. IMPLEMENTED TEST FILES
+
+src/app.controller.spec.ts
+- unit test file beside the root AppController and its behavior.
+
+test/app.e2e-spec.ts
+- end-to-end test for the running Nest application.
+
+When extending this project, add focused unit tests beside a changed service or controller and retain API behavior tests in test/.
